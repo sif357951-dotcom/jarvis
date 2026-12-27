@@ -1,0 +1,121 @@
+# Jarvis Auto-Pilot — free 24/7 batch runner on GitHub Actions.
+#
+# Every 15 minutes (and on manual "Run workflow") this job:
+#   1. installs requirements.txt + Playwright Chromium,
+#   2. writes .env from the single ENV_FILE repository secret,
+#   3. restores jarvis_leads.db from the Actions cache,
+#   4. runs `python jarvis_bot.py --once` (python-dotenv loads .env):
+#        pending Telegram updates -> one bounded Auto-Pilot batch (~7 min)
+#        -> exit 0,
+#   5. flushes SQLite WAL, deletes .env, and saves the DB back to the cache.
+#
+# Setup: in GitHub go to Settings -> Secrets and variables -> Actions ->
+# "New repository secret", name it ENV_FILE, and paste the full contents of
+# your local .env file as its value. Never commit .env to the repository.
+name: Jarvis Auto-Pilot (cron)
+
+on:
+  schedule:
+    # Every 15 minutes (UTC). GitHub may delay scheduled runs a few minutes,
+    # and disables schedules on repos with no activity for 60 days.
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+# Never let two batches overlap: the SQLite cache is read-modify-write.
+# cancel-in-progress: false lets the running batch finish (and save) normally.
+concurrency:
+  group: jarvis-autopilot-cron
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  jarvis-once:
+    name: Jarvis one-shot batch
+    runs-on: ubuntu-latest
+    # Keep the job shorter than the 15-minute schedule; the app's own
+    # RUN_ONCE_MAX_SECONDS budget (default 420s = 7 min, configurable in
+    # ENV_FILE) is enforced inside.
+    timeout-minutes: 12
+    env:
+      # Batch mode; python-dotenv loads all other settings from .env.
+      # Setting RUN_ONCE here guarantees one-shot mode even if ENV_FILE omits it.
+      RUN_ONCE: "true"
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      # Pass the secret via a step env var (never inline in shell code), so
+      # special characters in .env values cannot be expanded by the shell.
+      - name: Write .env from ENV_FILE secret
+        env:
+          ENV_FILE_CONTENT: ${{ secrets.ENV_FILE }}
+        run: |
+          if [ -z "$ENV_FILE_CONTENT" ]; then
+            echo "::error::ENV_FILE secret is empty; paste your .env contents into a repository secret named ENV_FILE"
+            exit 1
+          fi
+          python -c "import os, pathlib; pathlib.Path('.env').write_text(os.environ['ENV_FILE_CONTENT'], encoding='utf-8')"
+          chmod 600 .env
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Install Playwright Chromium (with Linux dependencies)
+        run: python -m playwright install --with-deps chromium
+
+      # Restore the newest cached database (prefix match jarvis-db-). The
+      # three files keep SQLite WAL data consistent if a previous run was killed.
+      - name: Restore SQLite database from cache
+        id: db-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            jarvis_leads.db
+            jarvis_leads.db-wal
+            jarvis_leads.db-shm
+          key: jarvis-db-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            jarvis-db-
+
+      # One-shot mode: pending Telegram updates -> one bounded Auto-Pilot
+      # batch (IMAP replies, follow-ups, auto-hunt if due, due emails) -> exit 0.
+      # config.py calls load_dotenv(BASE_DIR / ".env") on import.
+      - name: Run Jarvis one-shot batch
+        run: python jarvis_bot.py --once
+
+      # Even if the batch failed/timed out, fold WAL rows into the main DB
+      # file (best effort) so the cache below is complete and consistent.
+      - name: Checkpoint SQLite database
+        if: always() && hashFiles('jarvis_leads.db') != ''
+        run: python -c "import database; database.checkpoint_database()"
+
+      # Wipe credentials from the runner before caching/uploading artifacts.
+      - name: Remove .env
+        if: always()
+        run: rm -f .env
+
+      # Save under a fresh key each run; the next run restores the newest
+      # jarvis-db-* entry. Runs even when the batch exited with an error.
+      - name: Save SQLite database to cache
+        if: always() && hashFiles('jarvis_leads.db') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            jarvis_leads.db
+            jarvis_leads.db-wal
+            jarvis_leads.db-shm
+          key: jarvis-db-${{ github.run_id }}-${{ github.run_attempt }}
