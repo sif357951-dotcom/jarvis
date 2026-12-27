@@ -1631,6 +1631,162 @@ class JarvisBot:
             log.warning("Telegram polling returned unexpectedly; restarting in 2s")
             time.sleep(2)
 
+    def _dispatch_pending_updates(self, *, max_polls: int = 5) -> int:
+        """Fetch and process pending Telegram updates once (short poll only).
+
+        Uses ``getUpdates`` with ``long_polling_timeout=1`` (pyTelegramBotAPI
+        treats 0 as "use default"), so each request waits at most ~1 second on
+        the Bot API side.  Processed updates are acknowledged by the next
+        ``getUpdates`` call with ``offset = highest update_id + 1``, so the
+        same commands are never replayed on the next scheduled run.  Fail-soft:
+        Telegram/network errors are logged and treated as "no pending updates".
+        """
+        try:
+            self.bot.delete_webhook(drop_pending_updates=False)
+        except Exception as exc:
+            log.warning("Could not clear webhook before one-shot getUpdates: %s", exc)
+        processed = 0
+        offset: int | None = None
+        for _ in range(max(1, int(max_polls))):
+            try:
+                updates = self.bot.get_updates(
+                    offset=offset,
+                    limit=100,
+                    timeout=15,
+                    allowed_updates=list(config.TELEGRAM_ALLOWED_UPDATES),
+                    long_polling_timeout=1,
+                )
+            except Exception:
+                log.exception("Telegram getUpdates failed in one-shot mode")
+                break
+            if not updates:
+                # Empty page: also confirms the previous batch (offset ack).
+                return processed
+            updates = list(updates)
+            ids: list[int] = []
+            for update in updates:
+                try:
+                    ids.append(int(getattr(update, "update_id")))
+                except (TypeError, ValueError):
+                    continue
+            processed += len(updates)
+            try:
+                self.bot.process_new_updates(updates)
+            except Exception:
+                log.exception("Telegram update processing failed in one-shot mode")
+            if not ids:
+                break
+            offset = max(ids) + 1
+        if offset is not None:
+            # Acknowledge the last processed batch (best effort).
+            try:
+                self.bot.get_updates(
+                    offset=offset,
+                    limit=1,
+                    timeout=15,
+                    allowed_updates=list(config.TELEGRAM_ALLOWED_UPDATES),
+                    long_polling_timeout=1,
+                )
+            except Exception:
+                log.warning("Could not acknowledge processed Telegram updates")
+        return processed
+
+    def run_once(self, max_seconds: float | None = None) -> dict[str, Any]:
+        """One-shot / batch run for cron and GitHub Actions.
+
+        ``--once`` or ``RUN_ONCE=true`` calls this instead of the infinite
+        polling loop:
+
+        1. Fetch and process pending Telegram updates once (commands, text,
+           voice notes) and acknowledge them.
+        2. Wait (bounded by the same time budget) for any command job they
+           started, e.g. ``/hunt`` or ``/send``, so SQLite work is not
+           overlapped with the Auto-Pilot batch.
+        3. Run one bounded Auto-Pilot batch (IMAP replies, due follow-ups, a
+           small hunt when due, due outreach emails) inside the remaining
+           budget.
+
+        Fail-soft: every step is logged and summarised; callers exit 0.
+        """
+        budget = (
+            config.RUN_ONCE_MAX_SECONDS if max_seconds is None else float(max_seconds)
+        )
+        started = time.monotonic()
+        deadline = started + max(1.0, budget)
+        summary: dict[str, Any] = {
+            "telegram_updates": 0,
+            "jobs_waited": False,
+            "autopilot": {},
+            "elapsed_seconds": 0.0,
+        }
+
+        # (a) One getUpdates pass: pending Telegram messages and commands.
+        try:
+            summary["telegram_updates"] = self._dispatch_pending_updates()
+        except Exception:
+            log.exception("One-shot Telegram update step failed")
+
+        # Let command jobs (hunt/send/followup) finish before the Auto-Pilot
+        # batch, sharing the same overall time budget.
+        remaining = deadline - time.monotonic()
+        if self.jobs.is_running() and remaining > 0:
+            running = self.jobs.current()
+            log.info(
+                "One-shot: waiting up to %.0fs for Telegram job %r",
+                remaining,
+                running,
+            )
+            summary["jobs_waited"] = True
+            self.jobs.join(timeout=remaining)
+            if self.jobs.is_running():
+                log.warning(
+                    "One-shot: time budget reached; stopping Telegram job %r", running
+                )
+                self.jobs.request_stop()
+                self.jobs.join(timeout=5.0)
+
+        # (b) One full Auto-Pilot batch: IMAP replies, follow-ups, hunt if due,
+        #     and due outreach emails inside the remaining safe window.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            log.warning("One-shot: time budget exhausted before the Auto-Pilot batch")
+            summary["elapsed_seconds"] = round(time.monotonic() - started, 2)
+            return summary
+        ap = self.auto_pilot
+        if ap is None:
+            ap = scheduler.AutoPilot(
+                enabled=self._autopilot_enabled,
+                hunter_factory=self.hunter_factory,
+                sender_factory=self.sender_factory,
+                status_provider=self.status_provider,
+                notify=self._notify_owner_text,
+                backup=self._run_auto_backup,
+                language_provider=self._get_language,
+            )
+            self.auto_pilot = ap
+        else:
+            try:
+                self._autopilot_enabled = bool(
+                    getattr(ap, "enabled", self._autopilot_enabled)
+                )
+            except Exception:
+                pass
+        if not self._autopilot_enabled:
+            log.info("One-shot: Auto-Pilot is disabled; skipping the batch")
+            summary["autopilot"] = {
+                "enabled": False,
+                "actions": [],
+                "skipped": "disabled",
+            }
+        else:
+            try:
+                summary["autopilot"] = ap.run_once(max_seconds=remaining)
+            except Exception:
+                log.exception("One-shot Auto-Pilot batch failed")
+                summary["autopilot"] = {"enabled": True, "actions": [], "error": True}
+        summary["elapsed_seconds"] = round(time.monotonic() - started, 2)
+        return summary
+
     def stop(self) -> None:
         self._stopping = True
         self.jobs.request_stop()
@@ -3221,6 +3377,7 @@ def main(argv: list[str] | None = None) -> int:
             "Examples:\n"
             "  python jarvis_bot.py --check     # verify config/deps without polling\n"
             "  python jarvis_bot.py             # start the bot\n"
+            "  python jarvis_bot.py --once      # one-shot batch (cron/GitHub Actions)\n"
             "  python jarvis_bot.py --verbose   # debug logging\n"
         ),
     )
@@ -3229,8 +3386,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="validate configuration and dependencies, then exit without polling",
     )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help=(
+            "one-shot/batch mode: process pending Telegram updates, run one "
+            "bounded Auto-Pilot batch, then exit 0 (also enabled by RUN_ONCE=true)"
+        ),
+    )
     parser.add_argument("--verbose", "-v", action="store_true", help="enable DEBUG logging")
     args = parser.parse_args(argv)
+    once_mode = bool(args.once or config.RUN_ONCE)
 
     _configure_logging(bool(args.verbose))
     for warning in config.validate_config():
@@ -3290,10 +3456,20 @@ def main(argv: list[str] | None = None) -> int:
         )
         if getattr(config, "ON_RENDER", False):
             print("  platform        : Render detected (public bind on 0.0.0.0:$PORT)")
+        print(
+            f"  one-shot mode   : {'on' if once_mode else 'off'} "
+            f"(RUN_ONCE={config.RUN_ONCE}, budget={config.RUN_ONCE_MAX_SECONDS}s)"
+        )
         return 0
 
     db.init_db()
-    service = JarvisBot(token, allowed_user_id)
+    if once_mode:
+        # One-shot runs must dispatch Telegram handlers synchronously so the
+        # batch waits for them before exiting (threaded=False -> no worker pool).
+        bot_arg = telebot.TeleBot(token, threaded=False)
+        service = JarvisBot(token, allowed_user_id, bot=bot_arg)
+    else:
+        service = JarvisBot(token, allowed_user_id)
     log.info(
         "Jarvis Telegram bot starting | allowed_user_id=%s | voice_replies=%s | stt=%s",
         allowed_user_id,
@@ -3301,6 +3477,31 @@ def main(argv: list[str] | None = None) -> int:
         config.TELEGRAM_STT_MODEL,
     )
     _install_shutdown_signal_handlers()
+
+    if once_mode:
+        log.info(
+            "Jarvis one-shot batch mode | budget=%ss | Telegram updates -> "
+            "Auto-Pilot batch -> exit",
+            config.RUN_ONCE_MAX_SECONDS,
+        )
+        try:
+            summary = service.run_once()
+            log.info("Jarvis one-shot finished: %s", summary)
+        except KeyboardInterrupt:
+            log.info("Shutdown requested; exiting cleanly.")
+        except Exception:
+            # Fail-soft: a batch error must not prevent the DB cache save step.
+            log.exception("Jarvis one-shot run failed")
+        finally:
+            try:
+                service.stop()
+            except Exception:
+                log.exception("Error while stopping one-shot service")
+            # Fold the WAL into the main SQLite file before GitHub Actions
+            # caches the database (also flushes everything committed above).
+            db.checkpoint_database()
+        return 0
+
     health = None
     try:
         health = HealthServer(status_provider=service.health_status)

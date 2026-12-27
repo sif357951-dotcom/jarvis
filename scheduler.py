@@ -527,6 +527,95 @@ class AutoPilot:
         finally:
             self._tick_lock.release()
 
+    def run_once(
+        self, max_seconds: float | None = None, now: datetime | None = None
+    ) -> dict[str, Any]:
+        """Run one bounded Auto-Pilot batch for one-shot / cron runners.
+
+        Used by ``jarvis_bot.py --once`` and ``RUN_ONCE=true`` (GitHub Actions).
+        A batch always starts with a fresh IMAP reply check (and due bounce
+        alerts / daily digest + backup), then keeps ticking while accounts are
+        eligible to send, up to ``RUN_ONCE_MAX_SECONDS`` (default 420s = 7
+        minutes, capped at 600s).  During off-hours a single small hunt runs
+        when the lead queue is low; ``_should_hunt`` still enforces the daily
+        count, interval and threshold.  Per-account pacing in
+        ``account_schedule`` is untouched, so a batch can never send faster than
+        the configured human-like intervals.  Fail-soft: never raises.
+        """
+        budget = (
+            config.RUN_ONCE_MAX_SECONDS if max_seconds is None else float(max_seconds)
+        )
+        budget = max(1.0, budget)
+        deadline = time.monotonic() + budget
+        summary: dict[str, Any] = {
+            "enabled": bool(self.enabled),
+            "ticks": 0,
+            "actions": [],
+            "sends": 0,
+            "followups": 0,
+            "hunts": 0,
+            "errors": 0,
+            "timed_out": False,
+        }
+        if not self.enabled:
+            return summary
+
+        errors_before = int(self.stats.get("errors", 0))
+        # A batch is a fresh process (or explicit run): check IMAP once even if
+        # a long-lived instance checked recently.
+        self._next_reply_check_at = None
+        max_ticks = 25  # safety cap; real accounts are paced after one send each
+        while True:
+            if time.monotonic() >= deadline:
+                summary["timed_out"] = True
+                break
+            if summary["ticks"] >= max_ticks:
+                break
+            before_sends = int(self.stats.get("sends", 0))
+            before_followups = int(self.stats.get("followups", 0))
+            before_hunts = int(self.stats.get("hunts", 0))
+            try:
+                result = self.tick(now=now)
+            except Exception:
+                log.exception("Auto-Pilot batch tick failed")
+                self.stats["errors"] = int(self.stats.get("errors", 0)) + 1
+                result = {
+                    "enabled": bool(self.enabled),
+                    "actions": [],
+                    "skipped": "error",
+                }
+            summary["ticks"] += 1
+            actions = list(result.get("actions") or [])
+            for action in actions:
+                summary["actions"].append(action)
+            if not result.get("enabled", True):
+                break
+
+            sent_delta = int(self.stats.get("sends", 0)) - before_sends
+            followup_delta = int(self.stats.get("followups", 0)) - before_followups
+            hunt_delta = int(self.stats.get("hunts", 0)) - before_hunts
+            summary["sends"] += max(0, sent_delta)
+            summary["followups"] += max(0, followup_delta)
+            summary["hunts"] += max(0, hunt_delta)
+
+            if sent_delta > 0 or followup_delta > 0:
+                # Another account may still be eligible within the budget.
+                continue
+            if hunt_delta > 0:
+                # One small hunt batch per run.
+                break
+            if "send" in actions:
+                log.info(
+                    "Auto-Pilot batch: no inbox is eligible to send right now "
+                    "(pacing/cooldown/limits); leaving the rest for the next run"
+                )
+            break
+
+        summary["errors"] = max(
+            0, int(self.stats.get("errors", 0)) - errors_before
+        )
+        return summary
+
     def _tick_locked(self, now: datetime | None = None) -> dict[str, Any]:
         """Run every due Auto-Pilot task once for ``now`` (default: Eastern now)."""
         if not self.enabled:

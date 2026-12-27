@@ -2070,6 +2070,25 @@ def _remove_empty_sidecars(path: Path) -> None:
         _safe_unlink(sidecar)
 
 
+def checkpoint_database() -> bool:
+    """Best-effort WAL checkpoint so the main DB file holds every committed row.
+
+    Used by one-shot/cron runs (GitHub Actions) before the SQLite file is
+    cached or uploaded, and safe to call from any shutdown path.  Never raises;
+    returns ``True`` only when the checkpoint was verified complete.
+    """
+    try:
+        if not DB_PATH.exists():
+            return True
+        _checkpoint_for_restore(DB_PATH)
+        _remove_empty_sidecars(DB_PATH)
+        log.info("SQLite WAL checkpoint completed before exit")
+        return True
+    except Exception as exc:
+        log.warning("Could not checkpoint SQLite before exit: %s", exc)
+        return False
+
+
 def _rollback_restore(backup_bytes: bytes) -> bool:
     """Best-effort atomic rollback to the pre-restore snapshot bytes."""
     if not backup_bytes:

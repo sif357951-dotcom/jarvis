@@ -809,6 +809,16 @@ TELEGRAM_ALLOWED_UPDATES: tuple[str, ...] = ("message",)
 AUTO_PILOT = _env_bool("AUTO_PILOT", True)
 AUTO_PILOT_TICK_SECONDS = _env_int("AUTO_PILOT_TICK_SECONDS", 30, minimum=5)
 
+# One-shot / batch mode for scheduled runners (GitHub Actions cron, Cloud
+# Scheduler, ...): process pending Telegram updates once, run one bounded
+# Auto-Pilot batch, then exit 0. Enabled by the --once CLI flag or RUN_ONCE.
+# RUN_ONCE_MAX_SECONDS is the soft time budget for the batch (default 420s =
+# 7 minutes, capped at 600s to stay well inside a 15-minute cron interval).
+RUN_ONCE = _env_bool("RUN_ONCE", False)
+RUN_ONCE_MAX_SECONDS = min(
+    600, _env_int("RUN_ONCE_MAX_SECONDS", 420, minimum=30)
+)
+
 # Off-hours auto-hunting: run when fewer than this many 'new' leads wait,
 # at most AUTO_PILOT_HUNTS_PER_DAY times and spaced by the interval.
 AUTO_PILOT_HUNT_THRESHOLD = _env_int("AUTO_PILOT_HUNT_THRESHOLD", 20, minimum=0)
