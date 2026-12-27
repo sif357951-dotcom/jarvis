@@ -1,0 +1,42 @@
+# Render Blueprint (optional): deploy Jarvis as a Free Docker Web Service.
+# In Render: New + -> Blueprint -> pick this repo -> fill the secrets marked
+# sync:false. Or create a Web Service manually with Docker runtime + this
+# Dockerfile. Native Python alternative is documented in README.md.
+services:
+  - type: web
+    name: jarvis-autopilot
+    runtime: docker
+    plan: free
+    region: oregon
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    # GET / always returns 200 "Jarvis is alive" (Flask keep-alive server).
+    # Detailed status is on /health (set HEALTH_AUTH_TOKEN to protect it).
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      # --- required secrets / identity (fill in Render dashboard) ---
+      - key: ACCOUNTS
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: ALLOWED_TELEGRAM_USER_ID
+        sync: false
+      - key: LLM_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      # --- sender identity / compliance footer ---
+      - key: SENDER_NAME
+        sync: false
+      - key: COMPANY_NAME
+        sync: false
+      - key: COMPANY_PHONE
+        sync: false
+      - key: PHYSICAL_ADDRESS
+        sync: false
+      # --- optional hardening / persistence ---
+      # - key: HEALTH_AUTH_TOKEN   # protects /health detailed status on the public URL
+      #   sync: false
+      # - key: DB_PATH             # e.g. /var/data/jarvis_leads.db with a Render Disk
+      #   sync: false

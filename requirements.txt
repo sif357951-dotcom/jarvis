@@ -1,0 +1,17 @@
+python-dotenv>=1.0.1
+pytz>=2024.1
+requests>=2.31.0
+# Phase 2 lead hunter:
+beautifulsoup4>=4.12.0
+dnspython>=2.6.0
+playwright>=1.49.0
+# After pip install, install the Chromium browser binary once:
+#   python -m playwright install chromium
+# Phase 3 Telegram voice & text interface:
+pyTelegramBotAPI>=4.20.0
+edge-tts>=6.1.0
+# Phase 4 Auto-Pilot (scheduler, IMAP reply watcher, database backup) uses
+# only the Python standard library.
+# Render / keep-alive web server: lightweight Flask liveness + health endpoint
+# (GET / -> "Jarvis is alive", bound to 0.0.0.0:$PORT in a daemon thread).
+flask>=3.0.0
