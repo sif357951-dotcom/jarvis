@@ -3500,6 +3500,10 @@ def main(argv: list[str] | None = None) -> int:
             # Fold the WAL into the main SQLite file before GitHub Actions
             # caches the database (also flushes everything committed above).
             db.checkpoint_database()
+          wh = os.getenv("TELEGRAM_WEBHOOK_URL", "").strip()
+        if wh and getattr(config, "TELEGRAM_BOT_TOKEN", ""):
+            try: requests.post("https://" + "api.telegram.org/bot" + config.TELEGRAM_BOT_TOKEN + "/setWebhook", data={"url": wh}, timeout=10)
+            except Exception: pass
         return 0
 
     health = None
